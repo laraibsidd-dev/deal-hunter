@@ -151,6 +151,8 @@ jobs:
           fi
           docker compose pull
           docker compose up -d web
+          echo "first named ingest cycle on the VPS (one-shot worker: run --ai --notify --steals-only)"
+          timeout 600 docker compose run --rm --no-deps -T run || echo "ingest exited: $?"
           echo "verifying web health (compose healthcheck hits /health)"
           for i in $(seq 1 12); do
             state=$(docker inspect --format '{{.State.Health.Status}}' "$(docker compose ps -q web)" 2>/dev/null || echo starting)

@@ -153,7 +153,7 @@ def _ensure_demo(engine) -> None:
 
 
 def _all_listings(engine, limit: int) -> list[Listing]:
-    from deal_hunter.scrapers.reddit import _is_spam_post
+    from deal_hunter.scrapers.reddit import is_spam_post
 
     with Session(engine) as session:
         # Pull broadly (priced + not spam) across the DB, newest first.
@@ -164,7 +164,7 @@ def _all_listings(engine, limit: int) -> list[Listing]:
             .limit(limit)
         )
         all_l = list(session.exec(stmt).all())
-    clean = [l for l in all_l if not _is_spam_post(l.title, l.description or "")]
+    clean = [l for l in all_l if not is_spam_post(l.title, l.description or "")]
     # Stable sort: canonical (real hardware) first, then by recency of scraped_at.
     clean.sort(key=lambda l: (not bool(l.canonical_name), -((l.scraped_at or datetime.min).timestamp())))
     return clean

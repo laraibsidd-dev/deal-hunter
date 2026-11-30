@@ -33,7 +33,7 @@ def _is_snapshot_spam(title: str) -> bool:
 
 
 def export(limit: int = 300, fetch: int = 2000) -> Path:
-    from deal_hunter.scrapers.reddit import _is_spam_post
+    from deal_hunter.scrapers.reddit import is_spam_post
 
     eng = get_engine()
     with Session(eng) as s:
@@ -46,7 +46,7 @@ def export(limit: int = 300, fetch: int = 2000) -> Path:
         rows = list(s.exec(stmt).all())
     clean = [
         r for r in rows
-        if not _is_spam_post(r.title, r.description or "")
+        if not is_spam_post(r.title, r.description or "")
         and not _is_snapshot_spam(r.title)
     ]
     clean.sort(
