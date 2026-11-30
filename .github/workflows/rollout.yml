@@ -7,6 +7,11 @@ on:
         description: Git commit SHA to deploy
         required: false
         type: string
+  push:
+    tags: ['v*']
+
+env:
+  IMAGE: ghcr.io/laraib-sidd/deal-hunter
 
 jobs:
   rollout:
@@ -84,6 +89,20 @@ jobs:
 
           echo "copying compose, env, and scripts"
           ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p $REMOTE_DIR"
+          echo "capturing rollback reference (state before switch)"
+          ssh "${SSH_OPTS[@]}" "$TARGET" "REMOTE_DIR='$REMOTE_DIR' bash -s" <<'ROLLBACK'
+          set -euo pipefail
+          stamp=$(date -u +%Y%m%dT%H%M%SZ)
+          cap="$REMOTE_DIR/rollback/$stamp"
+          mkdir -p "$cap"
+          cd "$REMOTE_DIR"
+          for f in docker-compose.yml .env; do [ -f "$f" ] && cp -p "$f" "$cap/"; done
+          crontab -l > "$cap/crontab.txt" 2>/dev/null || true
+          docker ps --format '{{.Names}} {{.Image}}' > "$cap/containers.txt" 2>/dev/null || true
+          docker images --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' | grep deal-hunter > "$cap/images.txt" 2>/dev/null || true
+          docker run --rm -v deal-hunter_deal-hunter-data:/data alpine sh -c "[ -f /data/deals.db ] && cp -a /data/deals.db /data/deals.pre-rollback-$stamp.db" || true
+          echo "rollback captured in $cap"
+          ROLLBACK
           scp "${SSH_OPTS[@]}" deploy/contabo/docker-compose.yml "$TARGET:$REMOTE_DIR/docker-compose.yml"
           scp "${SSH_OPTS[@]}" "$HOME/deal-hunter.env" "$TARGET:$REMOTE_DIR/.env"
           scp "${SSH_OPTS[@]}" \
@@ -113,14 +132,37 @@ jobs:
 
           echo "pulling image and starting web"
           printf '%s\n' "$GITHUB_TOKEN" | ssh "${SSH_OPTS[@]}" "$TARGET" "docker login ghcr.io -u '$GITHUB_ACTOR' --password-stdin" >/dev/null
-          ssh "${SSH_OPTS[@]}" "$TARGET" "REMOTE_DIR='$REMOTE_DIR' bash -s" <<'REMOTE'
+          ssh "${SSH_OPTS[@]}" "$TARGET" "REMOTE_DIR='$REMOTE_DIR' IMAGE='$IMAGE' IMAGE_TAG='$IMAGE_TAG' bash -s" <<'REMOTE'
           set -euo pipefail
           cd "$REMOTE_DIR"
           if [ ! -f .volume-chowned ]; then
             docker run --rm -v deal-hunter_deal-hunter-data:/data alpine chown -R 1000:1000 /data
             touch .volume-chowned
           fi
+          echo "waiting for ${IMAGE}:${IMAGE_TAG} (built by the Build & Deploy workflow)"
+          ready=no
+          for i in $(seq 1 60); do
+            if docker manifest inspect "${IMAGE}:${IMAGE_TAG}" >/dev/null 2>&1; then ready=yes; break; fi
+            sleep 15
+          done
+          if [ "$ready" != yes ]; then
+            echo "release image ${IMAGE}:${IMAGE_TAG} never appeared; aborting before any state change"
+            exit 1
+          fi
           docker compose pull
           docker compose up -d web
+          echo "verifying web health (compose healthcheck hits /health)"
+          for i in $(seq 1 12); do
+            state=$(docker inspect --format '{{.State.Health.Status}}' "$(docker compose ps -q web)" 2>/dev/null || echo starting)
+            echo "web health: $state"
+            if [ "$state" = healthy ]; then break; fi
+            sleep 10
+          done
+          if [ "$state" != healthy ]; then
+            echo "web never became healthy; deploy considered failed (rollback refs above)"
+            docker compose logs --tail=50 web || true
+            exit 1
+          fi
+          docker compose ps
           docker logout ghcr.io >/dev/null
           REMOTE
