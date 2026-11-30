@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -13,7 +14,14 @@ from deal_hunter.bot import search_listings
 from deal_hunter.config import AppConfig, TelegramConfig
 from deal_hunter.db.engine import get_engine
 from deal_hunter.db.ingest import IngestionService
-from deal_hunter.db.models import Listing
+from deal_hunter.db.models import Listing, ProductAlias
+
+_GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+
+def _ai_motherboard(name: str, alias: str) -> dict:
+    result = {"canonical_name": name, "category": "motherboard", "msrp_inr": 1, "observed_alias": alias}
+    return {"choices": [{"message": {"content": json.dumps(result)}}]}
 
 
 def _engine(tmp_path):
@@ -100,7 +108,63 @@ class TestScoreDelta:
         assert analyses == {}
 
 
+    async def test_learns_one_alias_and_reuses_it_without_ai(self, tmp_path, httpx_mock) -> None:
+        engine = _engine(tmp_path)
+        first = _listing("a", "WTS clean used motherboard B-6-5-0 with box", 9000, "motherboard")
+        second = _listing("b", "WTS clean used motherboard B-5-5-0 with box", 7000, "motherboard")
+        same_model = _listing("c", "Local sale: B-6-5-0 including box and invoice", 8500, "motherboard")
+        different_token = _listing("d", "Local sale: B-6-5-0M including box and invoice", 8500, "motherboard")
+        IngestionService(engine).ingest_batch([first, second, same_model, different_token])
+        with Session(engine) as session:
+            first, second, same_model, different_token = session.exec(select(Listing).order_by(Listing.id)).all()
+
+        name = "AMD B650 Motherboard (AM5)"
+        httpx_mock.add_response(url=_GROQ_URL, json=_ai_motherboard(name, "B-6-5-0"))
+        httpx_mock.add_response(url=_GROQ_URL, json=_ai_motherboard("AMD B550 Motherboard (AM4)", "B-5-5-0"))
+        first_batch = await score_delta(engine, [first, second], ai_api_key="test-key")
+        assert first_batch[first.id].msrp == 16000
+        assert first_batch[second.id].canonical_name == "AMD B550 Motherboard (AM4)"
+
+        next_batch = await score_delta(engine, [same_model, different_token])
+        assert next_batch[same_model.id].canonical_name == name
+        assert next_batch[same_model.id].msrp == 16000
+        assert different_token.id not in next_batch
+        with Session(engine) as session:
+            assert session.get(Listing, same_model.id).canonical_name == name
+            aliases = session.exec(select(ProductAlias).where(ProductAlias.source == "ai")).all()
+            assert [alias.alias for alias in aliases] == ["b-6-5-0"]
+
+    @pytest.mark.parametrize(("name", "alias"), [
+        ("AMD B650 Motherboard (AM5)", "B650"),  # absent from the title
+        ("AMD B550 Motherboard (AM4)", "B-6-5-0"),  # disagrees with the catalog
+        ("AMD B650 Motherboard (AM5)", "B-6-5-0 WITH BOX"),  # no curated equivalent
+    ])
+    async def test_unguarded_proposals_do_not_write_aliases(self, tmp_path, httpx_mock, name, alias) -> None:
+        engine = _engine(tmp_path)
+        listing = _listing("a", "WTS clean used motherboard B-6-5-0 with box", 9000, "motherboard")
+        IngestionService(engine).ingest_batch([listing])
+        with Session(engine) as session:
+            listing = session.exec(select(Listing)).one()
+
+        httpx_mock.add_response(url=_GROQ_URL, json=_ai_motherboard(name, alias))
+        analyses = await score_delta(engine, [listing], ai_api_key="test-key")
+        assert listing.id in analyses
+        with Session(engine) as session:
+            assert session.exec(select(ProductAlias).where(ProductAlias.source == "ai")).first() is None
+
+
 class TestDecideAlerts:
+    def test_steals_only_matches_active_buy_offers_at_eight_or_higher(self) -> None:
+        rows = [_listing(str(n), title="RTX 3060 for sale") for n in range(1, 7)]
+        for index, row in enumerate(rows, start=1):
+            row.id = index
+        rows[4].status = "stale"
+        rows[5].title = "Need suggestions for RTX 3060"
+        analyses = {1: _analysis(8), 2: _analysis(7), 3: _analysis(9, "NEGOTIATE"),
+                    4: _analysis(10, "SCAM_RISK"), 5: _analysis(10), 6: _analysis(10)}
+        result = decide_alerts(rows, analyses, min_score=6, steals_only=True)
+        assert [listing.id for listing, _ in result] == [1]
+
     def test_keeps_buy_and_negotiate_above_threshold(self) -> None:
         listings = [_listing("a"), _listing("b"), _listing("c")]
         listings[0].id = 1
@@ -153,6 +217,17 @@ class TestDecideAlerts:
 
 
 class TestDispatch:
+    async def test_failed_telegram_request_keeps_listing_unmarked(self, tmp_path, httpx_mock) -> None:
+        engine = _engine(tmp_path)
+        IngestionService(engine).ingest_batch([_listing("failed")])
+        with Session(engine) as session:
+            listing = session.exec(select(Listing)).one()
+        config = AppConfig(telegram=TelegramConfig(enabled=True, bot_token="tok", chat_id="1"))
+        httpx_mock.add_response(url="https://api.telegram.org/bottok/sendMessage", status_code=500)
+        await dispatch(engine, config, [(listing, _analysis())])
+        with Session(engine) as session:
+            assert session.get(Listing, listing.id).alerted_at is None
+
     @pytest.mark.asyncio
     async def test_sends_listings_then_summary_and_marks_alerted(
         self, tmp_path, httpx_mock

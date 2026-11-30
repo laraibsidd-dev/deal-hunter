@@ -64,7 +64,8 @@ def _format_posted(posted_at: datetime | None) -> str:
         posted_at = posted_at.replace(tzinfo=UTC)
 
     ist_time = posted_at.astimezone(IST)
-    date_str = ist_time.strftime("%-d %b %Y, %-I:%M %p IST")
+    hour = ist_time.hour % 12 or 12
+    date_str = f"{ist_time.day} {ist_time:%b %Y}, {hour}:{ist_time:%M %p} IST"
     ago = _time_ago(posted_at)
     return f"{date_str} ({ago})"
 
@@ -212,11 +213,11 @@ async def send_deal_alert(
             logger.info("Telegram alert sent for %s", analysis.canonical_name)
             return True
 
-        logger.error("Telegram API returned %d: %s", resp.status_code, resp.text[:200])
+        logger.error("Telegram API returned HTTP %d", resp.status_code)
         return False
 
     except httpx.HTTPError as exc:
-        logger.error("Telegram send failed: %s", exc)
+        logger.error("Telegram send failed (%s)", type(exc).__name__)
         return False
 
 

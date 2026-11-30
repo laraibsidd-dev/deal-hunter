@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import func
 from sqlmodel import Session, col, select
 
+from deal_hunter.analysis.steals import BUYING_TITLE_PATTERN, SALE_TITLE, STEAL_MIN_SCORE, STEAL_VERDICT, steal_cutoff
 from deal_hunter.db.models import Listing, Seller, WatchHit, WatchRule
 
 
@@ -44,6 +45,31 @@ def dash_overview(engine) -> dict:
         "watches": watches,
         "watch_hits": watch_hits,
     }
+
+
+def steal_deal_conditions():
+    return (
+        Listing.status == "active",
+        Listing.price > 0,
+        Listing.deal_verdict == STEAL_VERDICT,
+        Listing.deal_score >= STEAL_MIN_SCORE,
+        func.coalesce(Listing.last_confirmed_at, Listing.scraped_at) >= steal_cutoff(),
+        (
+            (col(Listing.title).regexp_match(SALE_TITLE.pattern)
+             & ~col(Listing.title).regexp_match(BUYING_TITLE_PATTERN))
+            | ((Listing.source == "techenclave") & (Listing.category == "sell"))
+        ),
+    )
+
+
+def top_steals(engine, limit: int = 3) -> list[Listing]:
+    with Session(engine) as session:
+        stmt = (
+            select(Listing).where(*steal_deal_conditions())
+            .order_by(col(Listing.deal_score).desc(), col(Listing.last_confirmed_at).desc(), col(Listing.id).desc())
+            .limit(limit)
+        )
+        return list(session.exec(stmt).all())
 
 
 def recent_listings(engine, limit: int = 30, source: str | None = None) -> list[Listing]:
@@ -106,15 +132,15 @@ def marketplace_listings(
             )
 
         if sort == "price_low":
-            stmt = stmt.order_by(Listing.price.asc())
+            order = col(Listing.price).asc().nulls_last()
         elif sort == "price_high":
-            stmt = stmt.order_by(Listing.price.desc())
+            order = col(Listing.price).desc().nulls_last()
         elif sort == "score":
-            stmt = stmt.order_by(col(Listing.deal_score).desc())
+            order = col(Listing.deal_score).desc()
         else:
-            stmt = stmt.order_by(col(Listing.scraped_at).desc())
+            order = func.coalesce(Listing.last_confirmed_at, Listing.scraped_at).desc()
 
-        stmt = stmt.limit(limit)
+        stmt = stmt.order_by(order, col(Listing.id).desc()).limit(limit)
         return list(session.exec(stmt).all())
 
 

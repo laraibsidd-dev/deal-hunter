@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 import praw
 
+from deal_hunter.analysis.steals import is_seller_title
 from deal_hunter.config import AppConfig
 from deal_hunter.db.models import Listing
 from deal_hunter.scrapers.base import BaseScraper
@@ -104,8 +105,7 @@ class RedditScraper(BaseScraper):
         PRAW is synchronous, so this runs in an executor to not block the event loop.
         """
         if not self._client_id or not self._client_secret:
-            logger.warning("Reddit API credentials not configured — skipping Reddit scraper")
-            return []
+            raise RuntimeError("Reddit API credentials are not configured")
 
         import asyncio
         import os
@@ -140,6 +140,7 @@ class RedditScraper(BaseScraper):
         hardware_subs = [s for s in self._subreddits if s not in DEAL_SUBREDDITS]
         deal_subs = [s for s in self._subreddits if s in DEAL_SUBREDDITS]
         listings: list[Listing] = []
+        completed_feeds = 0
 
         # Hardware swap subs — scrape each individually at full depth
         hw_limit = max_pages * self._limit
@@ -154,8 +155,9 @@ class RedditScraper(BaseScraper):
                     if not _is_hardware_sale_post(title, body):
                         continue
                     listings.append(self._build_listing(submission))
-            except Exception as e:
-                logger.warning("r/%s failed: %s", sub, e)
+                completed_feeds += 1
+            except Exception as exc:
+                logger.warning("r/%s failed (%s)", sub, type(exc).__name__)
 
         # Deal subs — combined feed, hardware + intent filter
         if deal_subs:
@@ -171,9 +173,12 @@ class RedditScraper(BaseScraper):
                     if not _is_deal_post(title, body):
                         continue
                     listings.append(self._build_listing(submission))
-            except Exception as e:
-                logger.warning("Deal subs failed: %s", e)
+                completed_feeds += 1
+            except Exception as exc:
+                logger.warning("Deal subs failed (%s)", type(exc).__name__)
 
+        if not completed_feeds:
+            raise RuntimeError("No Reddit feeds could be read")
         self._log_results(len(listings))
         return listings
 
@@ -193,6 +198,7 @@ class RedditScraper(BaseScraper):
             title=title,
             description=body[:2000] if body else None,
             price=price,
+            category="sell" if is_seller_title(title) else "other",
             location=location,
             seller_name=str(submission.author) if submission.author else None,
             posted_at=posted_at,

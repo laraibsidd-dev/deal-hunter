@@ -1,6 +1,6 @@
 services:
   web:
-    image: ${DEAL_HUNTER_IMAGE:-ghcr.io/laraib-sidd/deal-hunter}:${DEAL_HUNTER_IMAGE_TAG}
+    image: ${DEAL_HUNTER_IMAGE_REF:-${DEAL_HUNTER_IMAGE:-ghcr.io/laraib-sidd/deal-hunter}:${DEAL_HUNTER_IMAGE_TAG}}
     restart: unless-stopped
     env_file: .env
     volumes:
@@ -29,18 +29,13 @@ services:
       start_period: 40s
 
   run:
-    image: ${DEAL_HUNTER_IMAGE:-ghcr.io/laraib-sidd/deal-hunter}:${DEAL_HUNTER_IMAGE_TAG}
+    image: ${DEAL_HUNTER_IMAGE_REF:-${DEAL_HUNTER_IMAGE:-ghcr.io/laraib-sidd/deal-hunter}:${DEAL_HUNTER_IMAGE_TAG}}
     restart: "no"
     env_file: .env
     volumes:
       - deal-hunter-data:/data
-    command:
-      - deal-hunter
-      - run
-      - --ai
-      - --min-score
-      - "6"
-      - --notify
+    profiles: ["ingest"]
+    command: ["run", "--ai", "--notify", "--steals-only"]
 
 volumes:
   deal-hunter-data:

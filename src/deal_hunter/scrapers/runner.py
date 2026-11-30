@@ -99,6 +99,7 @@ async def run_scrapers(
     circuit: CircuitBreaker | None = None,
     max_concurrent: int = 5,
     engine=None,
+    run_id: str | None = None,
 ) -> list[Listing]:
     """Run all scrapers (that aren't circuit-open) concurrently, collecting results.
 
@@ -106,7 +107,7 @@ async def run_scrapers(
     """
     breaker = circuit or CircuitBreaker()
     sem = asyncio.Semaphore(max_concurrent)
-    run_id = new_run_id()
+    run_id = run_id or new_run_id()
 
     async def _run(scraper: BaseScraper) -> tuple[list[Listing], dict]:
         source = scraper.source_name
@@ -114,6 +115,7 @@ async def run_scrapers(
         meta = {"source": source, "scraped": 0, "failed": False, "circuit_state": "closed"}
         if breaker.is_open(source):
             logger.warning("[%s] circuit open — skipping this cycle", source)
+            meta["failed"] = True
             meta["circuit_state"] = "open"
             return [], meta
         async with sem:

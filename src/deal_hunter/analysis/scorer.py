@@ -180,7 +180,7 @@ def _resolve_hw_and_price(
     """Resolve hardware identity (local only) and price."""
     hw = normalizer.normalize(text)
     if hw is None and description:
-        hw = normalizer.normalize(description)
+        hw = normalizer.normalize(description, include_learned=False)
 
     price = asking_price
     if price is None:
@@ -228,9 +228,9 @@ async def analyze_deal_async(
 ) -> DealAnalysis | None:
     """Analyze a listing with AI fallback for unknown products.
 
-    If `engine` is given, the fair-value model is corrected toward the live market median.
+    If `engine` is given, use catalog aliases and correct fair value toward the live market median.
     """
-    nrm = normalizer or HardwareNormalizer()
+    nrm = normalizer or HardwareNormalizer(engine=engine)
     hw, price = _resolve_hw_and_price(text, asking_price, description, nrm)
 
     # AI fallback for unrecognized products
@@ -238,6 +238,8 @@ async def analyze_deal_async(
         from deal_hunter.analysis.ai_normalizer import ai_normalize
 
         hw = await ai_normalize(text, description, api_key=ai_api_key)
+        if hw is not None and price is not None:
+            hw = nrm.learn_alias(text, hw) or hw
 
     if hw is None:
         logger.info("Could not identify hardware from: %s", text[:80])

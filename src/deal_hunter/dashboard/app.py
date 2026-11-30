@@ -6,6 +6,7 @@ lightweight HTML with GET forms for filtering.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from os import getenv
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -16,11 +17,13 @@ from sqlalchemy import func
 from sqlmodel import Session, col, select
 
 from deal_hunter.analysis.baseline import get_market_stat
+from deal_hunter.analysis.steals import STEAL_MIN_SCORE
 from deal_hunter.dashboard.present import (
     SIDEBAR_CATEGORIES,
     SIDEBAR_VERDICTS,
     category_visual,
     fmt_dt,
+    fmt_ingest_time,
     fmt_inr,
     live_run_status,
     price_delta,
@@ -39,7 +42,9 @@ from deal_hunter.db.repo_dash import (
     recent_listings,
     recent_watch_hits,
     source_breakdown,
+    steal_deal_conditions,
     top_canonical,
+    top_steals,
 )
 from deal_hunter.db.repo_meta import last_run_summary
 
@@ -71,6 +76,7 @@ templates.env.globals["score_display"] = score_display
 templates.env.globals["status_chip"] = status_chip
 templates.env.globals["fmt_dt"] = fmt_dt
 templates.env.globals["fmt_inr"] = fmt_inr
+templates.env.globals["fmt_ingest_time"] = fmt_ingest_time
 templates.env.globals["verdict_ui"] = verdict_ui
 templates.env.globals["sparkline_svg"] = sparkline_svg
 templates.env.globals["relative_time"] = relative_time
@@ -93,31 +99,34 @@ _engine = None
 def _db():
     global _engine
     if _engine is None:
-        _engine = get_engine()
+        db_path = getenv("DEAL_HUNTER_DB_PATH")
+        _engine = get_engine(Path(db_path)) if db_path else get_engine()
     return _engine
-
-
-def _listing_sort_ts(listing: Listing) -> datetime:
-    return listing.last_confirmed_at or listing.scraped_at or datetime.min.replace(tzinfo=UTC)
 
 
 def _render(request: Request, name: str, **ctx) -> HTMLResponse:
     ctx.setdefault("overview", dash_overview(_db()))
-    ctx.setdefault("live_status", live_run_status(last_run_summary(_db())))
+    ctx.setdefault("live_status", live_run_status(last_run_summary(_db(), source="ingest")))
     return templates.TemplateResponse(request, name, ctx)
 
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
+    db = _db()
+    latest = last_run_summary(db, source="ingest")
+    successful = last_run_summary(db, source="ingest", successful=True) if latest and latest["failed"] else latest
     return _render(
         request,
         "index.html",
         active="index",
-        listings=recent_listings(_db(), limit=25),
-        sources=source_breakdown(_db()),
-        top_canonical=top_canonical(_db()),
-        watches=get_watch_rules(_db()),
-        hits=recent_watch_hits(_db()),
+        listings=recent_listings(db, limit=12),
+        sources=source_breakdown(db),
+        top_canonical=top_canonical(db, limit=5),
+        steals=top_steals(db),
+        steal_min_score=STEAL_MIN_SCORE,
+        last_ingest=latest,
+        last_success=successful,
+        live_status=live_run_status(latest),
     )
 
 
@@ -138,16 +147,8 @@ def marketplace(
         source=source,
         min_price=min_price,
         max_price=max_price,
-        sort=sort if sort != "newest" else "score",
+        sort=sort,
     )
-    if sort == "newest":
-        listings.sort(key=_listing_sort_ts, reverse=True)
-    elif sort == "price_low":
-        listings.sort(key=lambda item: item.price if item.price is not None else float("inf"))
-    elif sort == "price_high":
-        listings.sort(key=lambda item: item.price if item.price is not None else float("-inf"), reverse=True)
-    elif sort == "score":
-        listings.sort(key=lambda item: item.deal_score if item.deal_score is not None else -1, reverse=True)
 
     return _render(
         request,
@@ -172,9 +173,10 @@ def deals(
     source: str | None = None,
     verdict: str | None = None,
     q: str | None = None,
+    steals: bool = False,
 ):
     db = _db()
-    scored_clause = (
+    scored_clause = steal_deal_conditions() if steals else (
         Listing.price.is_not(None),
         Listing.deal_score.is_not(None),
         Listing.deal_score >= 6,
@@ -211,7 +213,7 @@ def deals(
     empty_state = None
     if priced_count == 0:
         empty_state = "no_priced"
-    elif not scored_total:
+    elif not scored_total and not steals:
         empty_state = "no_scored"
 
     return _render(
@@ -224,6 +226,8 @@ def deals(
         filter_source=source or "",
         filter_verdict=verdict or "",
         filter_q=q or "",
+        steals_only=steals,
+        steal_min_score=STEAL_MIN_SCORE,
     )
 
 
@@ -277,7 +281,7 @@ def watch(request: Request):
 def health():
     db = _db()
     overview = dash_overview(db)
-    last = last_run_summary(db)
+    last = last_run_summary(db, source="ingest") or last_run_summary(db)
     body = (
         "ok — "
         f"listings={overview['total']} "
@@ -293,7 +297,7 @@ def health():
     else:
         body += "\nlast_run: none yet"
     status_code = 200
-    if last is None:
+    if last is None or last["failed"]:
         status_code = 503
     else:
         started = last["started_at"]

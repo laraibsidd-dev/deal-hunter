@@ -7,11 +7,12 @@ from datetime import UTC, datetime
 import pytest
 from sqlmodel import Session, select
 
-from deal_hunter.cli import _process_ingest_result
+from deal_hunter.cli import IngestSourcesUnavailableError, _process_ingest_result, _run_cycle
 from deal_hunter.config import AppConfig, TelegramConfig
 from deal_hunter.db.engine import get_engine
 from deal_hunter.db.ingest import IngestionService
 from deal_hunter.db.models import Listing
+from deal_hunter.db.repo_meta import last_run_summary
 
 
 def _listing(
@@ -48,6 +49,31 @@ def _reload(engine, source_id: str) -> Listing:
 
 
 class TestIngestScoreAlertCycle:
+    async def test_cycle_reports_persisted_counts_and_total_source_failure(self, tmp_path) -> None:
+        class Source:
+            source_name = "reddit"
+            failed = False
+
+            async def scrape(self, **kwargs):
+                if self.failed:
+                    raise RuntimeError("fixture error")
+                return [_listing("reddit", "success")]
+
+        config = _config(tmp_path)
+        engine = get_engine(config.db_path)
+        source = Source()
+        await _run_cycle(engine, config, [source])
+        good = last_run_summary(engine, source="ingest")
+        assert not good["failed"]
+        assert (good["scraped"], good["new"], good["scored"]) == (1, 1, 1)
+        assert good["finished_at"] is not None
+
+        source.failed = True
+        with pytest.raises(IngestSourcesUnavailableError):
+            await _run_cycle(engine, config, [source])
+        assert last_run_summary(engine, source="ingest")["failed"]
+        assert last_run_summary(engine, source="ingest", successful=True)["run_id"] == good["run_id"]
+
     @pytest.mark.asyncio
     async def test_alert_once_then_realert_on_eight_percent_drop(
         self, tmp_path, httpx_mock

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from deal_hunter.scrapers.parsing import extract_location, extract_price
 from deal_hunter.scrapers.reddit import RedditScraper, _is_hardware_sale_post
 
@@ -95,3 +97,12 @@ class TestKnownIdsCursor:
 
         assert len(listings) == 1
         assert listings[0].source_id == "aaa111"
+        assert listings[0].category == "sell"
+
+    def test_all_feeds_failed(self) -> None:
+        fake_reddit = MagicMock()
+        fake_reddit.subreddit.side_effect = RuntimeError("fixture error")
+        scraper = RedditScraper(client_id="test-id", client_secret="test-secret", subreddits=["IndianGaming"])
+        with patch("deal_hunter.scrapers.reddit.praw.Reddit", return_value=fake_reddit):
+            with pytest.raises(RuntimeError, match="No Reddit feeds could be read"):
+                scraper._scrape_sync(None, 3, None)

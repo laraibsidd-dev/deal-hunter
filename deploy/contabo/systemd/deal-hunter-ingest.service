@@ -1,0 +1,12 @@
+[Unit]
+Description=Deal Hunter listing ingest and steal-deal alerts
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/opt/deal-hunter/docker-compose.yml
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/deal-hunter
+ExecStart=/bin/bash /opt/deal-hunter/cron-run.sh
+TimeoutStartSec=30min

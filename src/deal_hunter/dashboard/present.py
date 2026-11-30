@@ -124,12 +124,23 @@ def relative_time(dt) -> str:
     return dt.strftime("%d %b")
 
 
+def fmt_ingest_time(dt) -> str:
+    from datetime import UTC, timedelta, timezone
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    ist = timezone(timedelta(hours=5, minutes=30))
+    return dt.astimezone(ist).strftime("%d %b %Y, %H:%M IST")
+
+
 def live_run_status(last: dict | None) -> dict:
     """Map last_run_summary to LIVE / STALE / OFF pill state."""
     from datetime import UTC, datetime, timedelta
 
     if last is None:
         return {"label": "OFF", "cls": "live-off", "pulse": False}
+    if last["failed"]:
+        return {"label": "FAILED", "cls": "live-stale", "pulse": False}
     started = last["started_at"]
     if started.tzinfo is None:
         started = started.replace(tzinfo=UTC)

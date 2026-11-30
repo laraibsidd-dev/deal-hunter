@@ -80,9 +80,9 @@ does NOT change user behavior unless the task says otherwise.
 - [x] Bundled curated/known-spec seed loaded via `CatalogService` (idempotent; 50 products, 167 aliases)
 - [x] Normalizer reads aliases from DB (merged on top of JSON) via `engine` param
 - [x] Trading-post coupon/UPI spam exclusion (negative-list; 5 tests)
-- [ ] Missing aliases self-learn from AI-normalize results (guarded)
+- [x] AI-normalize can learn title spellings backed by curated catalog aliases. Learned aliases use exact phrase matching and have batch and product caps. [Windows verification](../tasks/guarded-catalog-alias-learning.md).
 
-## M4 — HARDWARE CATALOG BASE COMPLETE ✅ (AI self-learn tracked as follow-up)
+## M4 — HARDWARE CATALOG SCALE-UP COMPLETE ✅
 
 ## M5 — AI Risk Model Correctness (from `hardware-scale-up.md`)
 - [ ] Fix SCAM_RISK over-fire (confidence-gated suspicious_price, threshold 0.65→0.5 for critical)

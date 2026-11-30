@@ -76,6 +76,12 @@
     .live-pill.live-stale .live-dot { background:var(--deal-negotiate); box-shadow:0 0 0 3px rgba(232,163,61,.18); }
     .live-pill.live-off { color:var(--text-4); }
     .live-pill.live-off .live-dot { background:var(--text-4); box-shadow:none; }
+    @media(max-width:560px) {
+      .topbar { height:auto; padding:10px 14px; flex-wrap:wrap; gap:6px 10px; }
+      .topnav { order:3; flex:1 0 100%; }
+      .topnav a { padding:6px 9px; }
+    }
+    @media(prefers-reduced-motion:reduce) { .live-pill.live-ok .live-dot { animation:none; } }
     @keyframes live-pulse { 0%,100%{opacity:1} 50%{opacity:.55} }
 
     /* ---------- layout ---------- */

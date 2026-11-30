@@ -142,7 +142,8 @@ async def _process_ingest_result(
     min_score: int,
     ai: bool,
     notify: bool,
-) -> None:
+    steals_only: bool = False,
+) -> int:
     from deal_hunter.alerts.match import match_watches
     from deal_hunter.alerts.pipeline import decide_alerts, dispatch, score_delta
     from deal_hunter.db.ingest import mark_stale
@@ -160,8 +161,14 @@ async def _process_ingest_result(
             analyses,
             min_score=min_score,
             price_drops=price_drops,
+            steals_only=steals_only,
         )
         await dispatch(engine, config, alerts)
+    return len(analyses)
+
+
+class IngestSourcesUnavailableError(RuntimeError):
+    """No configured listing source completed a scrape."""
 
 
 async def _run_cycle(
@@ -174,26 +181,35 @@ async def _run_cycle(
     min_score: int = 6,
     ai: bool = False,
     notify: bool = False,
+    steals_only: bool = False,
 ):
     from deal_hunter.db.ingest import IngestionService
+    from deal_hunter.db.repo_meta import log_run, new_run_id, scrape_outcomes
     from deal_hunter.scrapers.runner import run_scrapers
 
-    listings = await run_scrapers(
-        scrapers,
-        keywords=keywords,
-        max_pages=max_pages,
-        engine=engine,
-    )
-    ingest_result = IngestionService(engine).ingest_batch(listings)
-    await _process_ingest_result(
-        engine,
-        config,
-        ingest_result,
-        min_score=min_score,
-        ai=ai,
-        notify=notify,
-    )
-    return ingest_result
+    started = datetime.now(UTC)
+    run_id = new_run_id()
+    stats = {"scraped": 0, "new": 0, "scored": 0, "failed": True, "circuit_state": "failed"}
+    try:
+        listings = await run_scrapers(scrapers, keywords=keywords, max_pages=max_pages, engine=engine, run_id=run_id)
+        stats["scraped"] = len(listings)
+        outcomes = scrape_outcomes(engine, run_id)
+        if not any(outcomes):
+            raise IngestSourcesUnavailableError("All listing sources failed. Check scraper status for this run.")
+        ingest_result = IngestionService(engine).ingest_batch(listings)
+        stats["new"] = len(ingest_result.new)
+        stats["scored"] = await _process_ingest_result(
+            engine, config, ingest_result, min_score=min_score, ai=ai, notify=notify, steals_only=steals_only,
+        )
+        stats["failed"] = False
+        stats["circuit_state"] = "closed" if all(outcomes) else "partial"
+        return ingest_result
+    finally:
+        finished = datetime.now(UTC)
+        log_run(engine, {
+            **stats, "source": "ingest", "run_id": run_id, "started_at": started, "finished_at": finished,
+            "duration_ms": int((finished - started).total_seconds() * 1000),
+        })
 
 
 
@@ -522,6 +538,7 @@ def run(
     min_score: Annotated[int, typer.Option("--min-score", "-m", help="Minimum deal score for alerts")] = 6,
     ai: Annotated[bool, typer.Option("--ai", help="Use Groq AI for scoring unknown products")] = False,
     notify: Annotated[bool, typer.Option("--notify", help="Send Telegram alerts for good deals")] = False,
+    steals_only: Annotated[bool, typer.Option("--steals-only", help="Alert only on steal deals")] = False,
     verbose: Annotated[bool, typer.Option("--verbose", "-v")] = False,
 ) -> None:
     """Run scrape, ingest, score, and optional alerts in one cycle."""
@@ -561,6 +578,7 @@ def run(
                 min_score=min_score,
                 ai=ai,
                 notify=notify,
+                steals_only=steals_only,
             )
         )
 
@@ -585,18 +603,20 @@ async def _watch_loop(
 
     while True:
         console.print(f"[dim]{time.strftime('%H:%M:%S')}[/] Running cycle...", end=" ")
-        result = await _run_cycle(
-            engine,
-            config,
-            scrapers,
-            max_pages=2,
-            min_score=min_score,
-            ai=ai,
-            notify=notify,
-        )
-        console.print(
-            f"{len(result.new)} new, {len(result.seen)} unchanged, {len(result.price_drops)} drops."
-        )
+        try:
+            result = await _run_cycle(
+                engine,
+                config,
+                scrapers,
+                max_pages=2,
+                min_score=min_score,
+                ai=ai,
+                notify=notify,
+            )
+        except IngestSourcesUnavailableError as exc:
+            console.print(f"[yellow]{exc}[/]")
+        else:
+            console.print(f"{len(result.new)} new, {len(result.seen)} unchanged, {len(result.price_drops)} drops.")
         console.print(f"  Next cycle in {interval}s...\n")
         await asyncio.sleep(interval)
 

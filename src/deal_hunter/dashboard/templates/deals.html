@@ -1,25 +1,30 @@
 {% extends "base.html" %}
 {% block title %}Deals · Deal Hunter{% endblock %}
 {% block content %}
-<div class="section-title"><span>Deals</span><span class="faint">{% if deals %}{{ deals|length }} scored{% else %}shortlist{% endif %}</span></div>
+<div class="section-title"><span>{{ "Steal deals" if steals_only else "Deals" }}</span><span class="faint">{% if deals %}{{ deals|length }} scored{% else %}shortlist{% endif %}</span></div>
 
 <form class="filterbar" method="get" action="/deals">
-  <input class="search-input" type="search" name="q" placeholder="Filter by product name…" value="{{ filter_q }}">
-  <select name="source">
+  {% if steals_only %}<input type="hidden" name="steals" value="true">{% endif %}
+  <input aria-label="Product name" class="search-input" type="search" name="q" placeholder="Filter by product name…" value="{{ filter_q }}">
+  <select name="source" aria-label="Source">
     <option value="">All sources</option>
     {% for s, _ in sources %}
     <option value="{{ s }}" {% if filter_source == s %}selected{% endif %}>{{ s }}</option>
     {% endfor %}
   </select>
-  <select name="verdict">
+  {% if not steals_only %}<select name="verdict" aria-label="Verdict">
     <option value="">Any verdict</option>
     <option value="BUY" {% if filter_verdict == 'BUY' %}selected{% endif %}>Buy</option>
     <option value="NEGOTIATE" {% if filter_verdict == 'NEGOTIATE' %}selected{% endif %}>Negotiate</option>
     <option value="PASS" {% if filter_verdict == 'PASS' %}selected{% endif %}>Pass</option>
     <option value="SCAM_RISK" {% if filter_verdict == 'SCAM_RISK' %}selected{% endif %}>Scam risk</option>
-  </select>
+  </select>{% endif %}
   <button class="btn btn-sm" type="submit">Apply</button>
-  <a class="btn btn-sm" href="/deals">Reset</a>
+  {% if steals_only %}
+  <a class="btn btn-sm" href="/deals">All deals</a>
+  {% else %}
+  <a class="btn btn-sm" href="/deals?steals=true">Steal deals</a>
+  {% endif %}
 </form>
 
 {% if empty_state == 'no_priced' %}
@@ -61,6 +66,8 @@
   </div>
   {% endfor %}
 </div>
+{% elif steals_only %}
+<div class="empty"><p>No matching steal deals.</p><p class="hint">Recent seller offers rated BUY at {{ steal_min_score }}/10 or higher appear here.</p></div>
 {% else %}
 <div class="empty"><div class="ic">◌</div><p>No deals match these filters.</p><p class="hint">Try a different source, verdict, or search term.</p></div>
 {% endif %}

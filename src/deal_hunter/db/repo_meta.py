@@ -57,12 +57,15 @@ def latest_runs(engine, limit: int = 20) -> list[RunLog]:
         )
 
 
-def last_run_summary(engine) -> dict | None:
-    """Latest run per the most recent started_at — used by /health."""
+def last_run_summary(engine, *, source: str | None = None, successful: bool = False) -> dict | None:
+    """Return the newest matching run, with stable ordering for tied timestamps."""
+    stmt = select(RunLog).order_by(RunLog.started_at.desc(), RunLog.id.desc())
+    if source:
+        stmt = stmt.where(RunLog.source == source)
+    if successful:
+        stmt = stmt.where(RunLog.failed == False)  # noqa: E712
     with Session(engine) as session:
-        row = session.exec(
-            select(RunLog).order_by(RunLog.started_at.desc())
-        ).first()
+        row = session.exec(stmt.limit(1)).first()
         if row is None:
             return None
         return {
@@ -75,7 +78,15 @@ def last_run_summary(engine) -> dict | None:
             "circuit_state": row.circuit_state,
             "duration_ms": row.duration_ms,
             "started_at": row.started_at,
+            "finished_at": row.finished_at,
         }
+
+
+def scrape_outcomes(engine, run_id: str) -> list[bool]:
+    """Return whether each source in this run succeeded."""
+    with Session(engine) as session:
+        return [not failed for failed in session.exec(select(RunLog.failed).where(RunLog.run_id == run_id))]
+
 
 class ScrapeCursor(SQLModel, table=True):
     """Incremental scrape watermark per source bucket (category id or subreddit name)."""

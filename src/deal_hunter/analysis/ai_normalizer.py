@@ -23,6 +23,8 @@ Return a JSON object with these fields:
 - generation: tech generation or series (e.g. "PCIe Gen5", "Zen 4", "Wi-Fi 6E")
 - msrp_inr: estimated NEW retail price in India in INR (integer)
 - release_year: YYYY or YYYY-MM if known
+- observed_alias: copy the exact model phrase from the listing title, including model suffixes.
+  Use null if the title does not contain a specific model phrase.
 
 Use current Indian retail prices (Amazon.in/Flipkart). Be accurate with MSRP."""
 
@@ -75,7 +77,7 @@ async def ai_normalize(
 
         parsed = json.loads(extract_content(response))
         # Groq sometimes wraps in a list
-        result = parsed[0] if isinstance(parsed, list) else parsed
+        result = next(iter(parsed), None) if isinstance(parsed, list) else parsed
         if not isinstance(result, dict):
             return None
 
@@ -86,6 +88,7 @@ async def ai_normalize(
         if len(release) == 4:
             release = f"{release}-01"
 
+        observed_alias = result.get("observed_alias")
         match = HardwareMatch(
             hardware_id=f"ai-{result.get('category', 'other')}-{hash(title) & 0xFFFF:04x}",
             canonical_name=result.get("canonical_name") or title,
@@ -95,6 +98,7 @@ async def ai_normalize(
             msrp_inr=int(result.get("msrp_inr") or 0),
             release_date=str(release),
             confidence=0.75,
+            observed_alias=observed_alias if isinstance(observed_alias, str) else "",
         )
 
         # Cache the successful result to avoid re-billing

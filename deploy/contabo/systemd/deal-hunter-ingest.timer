@@ -1,0 +1,9 @@
+[Unit]
+Description=Run Deal Hunter ingest every two hours
+
+[Timer]
+OnCalendar=*-*-* 00/2:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

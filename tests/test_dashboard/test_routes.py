@@ -48,16 +48,74 @@ class TestDashboardRoutes:
         assert r.status_code == 200
         assert "Deal Hunter" in r.text
 
-    def test_index_mutes_buy_signals_when_zero(self, client: TestClient) -> None:
+    def test_index_marks_unverified_listings_and_empty_shortlist(self, client: TestClient) -> None:
         r = client.get("/")
         assert r.status_code == 200
-        assert "no buy signals yet" in r.text
-        assert "▲ buy signals" not in r.text
+        assert "Ingest has not run yet" in r.text
+        assert "No qualifying offers yet" in r.text
+
+    def test_steal_shortlist_and_ingest_status(self, client: TestClient, tmp_path) -> None:
+        engine = get_engine(tmp_path / "dash.db")
+        now = datetime.now(UTC)
+        log_run(engine, {
+            "run_id": "good", "source": "ingest", "scraped": 12, "new": 3, "scored": 2,
+            "started_at": now - timedelta(minutes=5), "finished_at": now - timedelta(minutes=4),
+        })
+        _add_listing(engine, source_id="steal", canonical_name="RTX 4090", deal_score=9, deal_verdict="BUY")
+        _add_listing(engine, source_id="stale", canonical_name="Old deal", deal_score=10,
+                     deal_verdict="BUY", status="stale")
+        _add_listing(engine, source_id="risk", canonical_name="Risky deal", deal_score=10, deal_verdict="SCAM_RISK")
+
+        _add_listing(engine, source_id="discussion", title="What GPU should I buy?", canonical_name="GPU advice",
+                     deal_score=10, deal_verdict="BUY")
+        _add_listing(engine, source_id="historical", canonical_name="Historical deal", deal_score=10,
+                     deal_verdict="BUY", last_confirmed_at=now - timedelta(days=5))
+
+        overview = client.get("/").text
+        assert "Ingest up to date" in overview
+        assert "12 scanned · 3 new · 2 scored" in overview
+        shortlist = client.get("/deals?steals=true").text
+        assert "RTX 4090" in shortlist
+        assert "Old deal" not in shortlist
+        assert "Risky deal" not in shortlist
+        assert "GPU advice" not in shortlist
+        assert "Historical deal" not in shortlist
+
+        log_run(engine, {"run_id": "bad", "source": "ingest", "failed": True, "started_at": now})
+        assert "Last successful ingest" in client.get("/").text
+        assert client.get("/health").status_code == 503
+
+    def test_ingest_staleness_is_visible(self, client: TestClient, tmp_path) -> None:
+        engine = get_engine(tmp_path / "dash.db")
+        log_run(engine, {"run_id": "old", "source": "ingest", "started_at": datetime.now(UTC) - timedelta(hours=4)})
+        assert "Listings may be out of date" in client.get("/").text
+
+    def test_dashboard_db_uses_deployment_path(self, monkeypatch, tmp_path) -> None:
+        expected = tmp_path / "mounted.db"
+        monkeypatch.setattr(app_module, "_engine", None)
+        monkeypatch.setenv("DEAL_HUNTER_DB_PATH", str(expected))
+        assert app_module._db().url.database == str(expected)
 
     def test_marketplace_200(self, client: TestClient) -> None:
         r = client.get("/marketplace")
         assert r.status_code == 200
         assert "Listing" in r.text or "no listings" in r.text.lower()
+
+    def test_marketplace_newest_sorts_before_limiting_rows(self, client: TestClient, tmp_path) -> None:
+        engine = get_engine(tmp_path / "dash.db")
+        then = datetime.now(UTC) - timedelta(hours=6)
+        with Session(engine) as session:
+            session.add_all([
+                Listing(
+                    source="reddit", source_id=f"scored-{i}", fingerprint=f"fp-{i}", url="https://example.com/old",
+                    title="Older scored listing", deal_score=9, scraped_at=then, last_confirmed_at=then,
+                )
+                for i in range(200)
+            ])
+            session.commit()
+        _add_listing(engine, source_id="fresh", title="Newest unscored offer", scraped_at=then)
+        assert "Newest unscored offer" in client.get("/marketplace").text
+        assert "Newest unscored offer" not in client.get("/marketplace?sort=score").text
 
     def test_marketplace_category_filter(self, client: TestClient) -> None:
         r = client.get("/marketplace?category=gpu")
@@ -141,7 +199,7 @@ class TestDashboardRoutes:
             engine,
             {
                 "run_id": "abc123",
-                "source": "all",
+                "source": "ingest",
                 "scraped": 1,
                 "new": 1,
                 "scored": 1,

@@ -9,10 +9,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from rapidfuzz import fuzz, process
+from sqlalchemy.exc import SQLAlchemyError
+
+from deal_hunter.db.catalog import CatalogService
+from deal_hunter.db.models import Product
 
 logger = logging.getLogger(__name__)
 
 _DATA_DIR = Path(__file__).parent.parent / "data"
+_MIN_ALIAS_CONFIDENCE = 0.75
+_OBSERVED_ALIAS = re.compile(r"[a-z0-9]+(?:[ -][a-z0-9]+)*")
+
+
+def _alias_pattern(alias: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![\w-]){re.escape(alias)}(?![\w-])")
 
 
 @dataclass(frozen=True)
@@ -28,6 +38,7 @@ class HardwareMatch:
     release_date: str
     confidence: float  # 0.0 - 1.0
     specs: dict = field(default_factory=dict)
+    observed_alias: str = ""
 
 
 # Pre-compiled regex patterns for common hardware naming conventions.
@@ -99,45 +110,80 @@ class HardwareNormalizer:
                 for alias in entry.get("aliases", []):
                     self._alias_map[alias.lower()] = hw_id
 
-        # Merge DB catalog aliases if an engine is available (M4).
-        if engine is not None:
+        self._catalog = CatalogService(engine) if engine is not None else None
+        self._learned_aliases: dict[re.Pattern[str], tuple[str, float]] = {}
+        self._learned_in_batch = False
+        if self._catalog is not None:
             try:
-                from deal_hunter.db.catalog import CatalogService
-
-                svc = CatalogService(engine)
-                for alias, (product_id, category, canonical_name, conf) in svc.alias_map().items():
-                    if alias not in self._alias_map:
-                        hw_id = f"db-{product_id}"
-                        self._entries.setdefault(hw_id, {
-                            "id": hw_id,
-                            "name": canonical_name,
-                            "category": category,
-                            "brand": "",
-                            "generation": "",
-                            "release_date": "",
-                            "msrp_inr": 0,
-                            "confidence": float(conf),
-                        })
-                        self._alias_map[alias] = hw_id
-            except Exception:  # pragma: no cover
+                for alias, product in self._catalog.alias_rows():
+                    self._add_catalog_entry(product)
+                    if alias.source == "ai":
+                        self._learned_aliases.setdefault(
+                            _alias_pattern(alias.alias), (product.hardware_id, alias.confidence)
+                        )
+                    else:
+                        self._alias_map.setdefault(alias.alias, product.hardware_id)
+            except SQLAlchemyError:  # pragma: no cover
                 logger.warning("Could not merge catalog aliases into normalizer", exc_info=True)
 
         self._alias_choices = list(self._alias_map.keys())
         logger.info("Loaded %d hardware entries, %d aliases", len(self._entries), len(self._alias_map))
 
-    def normalize(self, text: str) -> HardwareMatch | None:
+    def _add_catalog_entry(self, product: Product) -> None:
+        self._entries.setdefault(product.hardware_id, {
+            "name": product.canonical_name,
+            "category": product.category,
+            "brand": product.brand,
+            "generation": product.generation,
+            "release_date": product.release_date or "",
+            "msrp_inr": product.msrp_inr or 0,
+        })
+
+    def learn_alias(self, title: str, match: HardwareMatch) -> HardwareMatch | None:
+        """Learn at most one corroborated model phrase per scoring batch."""
+        if self._catalog is None or self._learned_in_batch or not match.confidence >= _MIN_ALIAS_CONFIDENCE:
+            return None
+        if not isinstance(match.canonical_name, str) or not isinstance(match.category, str):
+            return None
+        alias = " ".join(match.observed_alias.lower().split())
+        if not 5 <= len(alias) <= 48 or not _OBSERVED_ALIAS.fullmatch(alias):
+            return None
+        pattern = _alias_pattern(alias)
+        if not pattern.search(" ".join(title[:200].lower().split())):
+            return None
+
+        try:
+            self._catalog.seed_from_json(only_if_empty=True)
+            product = self._catalog.learn_alias(alias, match.canonical_name, match.category, match.confidence)
+        except SQLAlchemyError:
+            logger.warning("Could not persist learned catalog alias")
+            return None
+        if product is None:
+            return None
+
+        self._learned_in_batch = True
+        self._add_catalog_entry(product)
+        self._learned_aliases[pattern] = (product.hardware_id, match.confidence)
+        return self._build_match(product.hardware_id, confidence=match.confidence)
+
+    def normalize(self, text: str, *, include_learned: bool = True) -> HardwareMatch | None:
         """Try to identify hardware from free-text. Returns None if unrecognized."""
         text_lower = text.lower().strip()
 
-        # Stage 1: Regex patterns (fast, high confidence)
-        match = self._try_regex(text_lower)
+        match = self._try_regex(text_lower) or self._try_fuzzy(text_lower)
         if match:
             return match
 
-        # Stage 2: Fuzzy match against alias table
-        match = self._try_fuzzy(text_lower)
-        if match:
-            return match
+        if include_learned and self._learned_aliases:
+            title = " ".join(text_lower.split())
+            candidates = {
+                hw_id: confidence
+                for pattern, (hw_id, confidence) in self._learned_aliases.items()
+                if pattern.search(title)
+            }
+            if len(candidates) == 1:
+                hw_id, confidence = candidates.popitem()
+                return self._build_match(hw_id, confidence=confidence)
 
         logger.debug("Could not normalize: %s", text[:80])
         return None

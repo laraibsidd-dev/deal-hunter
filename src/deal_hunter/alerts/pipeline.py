@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import logging
 
+from deal_hunter.analysis.normalizer import HardwareNormalizer
 from deal_hunter.analysis.schemas import DealAnalysis
 from deal_hunter.analysis.scorer import analyze_deal_async
+from deal_hunter.analysis.steals import STEAL_MIN_SCORE, STEAL_VERDICT, is_recent_offer, steal_cutoff
 from deal_hunter.config import AppConfig
 from deal_hunter.db.ingest import mark_alerted, persist_scores
 from deal_hunter.db.models import Listing
@@ -28,6 +30,7 @@ async def score_delta(
     """Score only the given listings and persist analysis fields."""
     rows: list[tuple[int, DealAnalysis]] = []
     analyses: dict[int, DealAnalysis] = {}
+    normalizer = HardwareNormalizer(engine=engine)
 
     for listing in listings:
         if listing.price is None or listing.id is None:
@@ -39,6 +42,7 @@ async def score_delta(
             asking_price=int(listing.price),
             location=listing.location or "",
             description=listing.description or "",
+            normalizer=normalizer,
             ai_api_key=ai_api_key,
             engine=engine,
         )
@@ -64,6 +68,7 @@ def decide_alerts(
     *,
     min_score: int,
     price_drops: list[tuple[Listing, float, float]] | None = None,
+    steals_only: bool = False,
 ) -> list[tuple[Listing, DealAnalysis]]:
     """Pick up to five listings that merit a Telegram alert this cycle."""
     re_alert_ids: set[int] = set()
@@ -74,6 +79,7 @@ def decide_alerts(
             re_alert_ids.add(listing.id)
 
     alerts: list[tuple[Listing, DealAnalysis]] = []
+    cutoff = steal_cutoff()
     for listing in listings:
         if listing.id is None:
             continue
@@ -81,6 +87,15 @@ def decide_alerts(
         if analysis is None:
             continue
         if analysis.verdict not in _GOOD_VERDICTS:
+            continue
+        if steals_only and (
+            listing.status != "active" or analysis.asking_price <= 0
+            or analysis.verdict != STEAL_VERDICT or analysis.deal_score < STEAL_MIN_SCORE
+            or not is_recent_offer(
+                listing.source, listing.category, listing.title,
+                listing.last_confirmed_at or listing.scraped_at, cutoff,
+            )
+        ):
             continue
         if analysis.deal_score < min_score:
             continue
@@ -105,8 +120,9 @@ async def dispatch(
     if not config.telegram.bot_token or not config.telegram.chat_id:
         return
 
+    sent: list[DealAnalysis] = []
     for listing, analysis in alerts:
-        await send_deal_alert(
+        delivered = await send_deal_alert(
             bot_token=config.telegram.bot_token,
             chat_id=config.telegram.chat_id,
             analysis=analysis,
@@ -114,13 +130,16 @@ async def dispatch(
             posted_at=listing.posted_at,
         )
 
-    await send_summary(
-        bot_token=config.telegram.bot_token,
-        chat_id=config.telegram.chat_id,
-        total_scraped=len(alerts),
-        deals_found=len(alerts),
-        top_deals=[analysis for _, analysis in alerts],
-    )
+        if delivered:
+            sent.append(analysis)
+            if listing.id is not None:
+                mark_alerted(engine, [listing.id])
 
-    listing_ids = [listing.id for listing, _ in alerts if listing.id is not None]
-    mark_alerted(engine, listing_ids)
+    if sent:
+        await send_summary(
+            bot_token=config.telegram.bot_token,
+            chat_id=config.telegram.chat_id,
+            total_scraped=len(alerts),
+            deals_found=len(sent),
+            top_deals=sent,
+        )
