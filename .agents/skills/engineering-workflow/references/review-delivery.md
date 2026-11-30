@@ -1,0 +1,3 @@
+# Review and delivery
+
+Review the actual diff against acceptance. Findings need a concrete consequence, supporting location and suggested direction; distinguish confirmed defects from questions and static-only concerns. Add security/data checks when the change touches auth, personal data, finance, external inputs or secrets. Independent review is conditional on authorization and risk, with read-only ownership. When a release is approved, verify the intended revision, remote CI, deployment result and live persisted behavior separately. Record rollback and reconcile remote action IDs before retrying. No implicit commits, PRs, messages or deploys.
